@@ -114,7 +114,8 @@ unsafe fn set_delegate(handler: Option<Box<dyn AppHandler>>) {
     let state = DelegateState { handler };
     let handler_ptr = Box::into_raw(Box::new(state));
     (*delegate).set_ivar(APP_HANDLER_IVAR, handler_ptr as *mut c_void);
-    // Set the url scheme handler
+    // Apple uses the same four-character code for kInternetEventClass and kAEGetURL.
+    const GET_URL_EVENT: u32 = u32::from_be_bytes(*b"GURL");
     let Some(cls) = Class::get("NSAppleEventManager") else {
         log::error!("Failed to get NSAppleEventManager");
         return;
@@ -123,8 +124,8 @@ unsafe fn set_delegate(handler: Option<Box<dyn AppHandler>>) {
     let _: () = msg_send![manager,
                               setEventHandler: delegate
                               andSelector: sel!(handleEvent:withReplyEvent:)
-                              forEventClass: fruitbasket::kInternetEventClass
-                              andEventID: fruitbasket::kAEGetURL];
+                              forEventClass: GET_URL_EVENT
+                              andEventID: GET_URL_EVENT];
     let () = msg_send![NSApp(), setDelegate: delegate];
 }
 

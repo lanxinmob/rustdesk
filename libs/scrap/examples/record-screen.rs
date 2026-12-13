@@ -1,11 +1,11 @@
 extern crate docopt;
-extern crate quest;
 extern crate repng;
 extern crate scrap;
 extern crate serde;
 extern crate webm;
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -73,9 +73,14 @@ fn main() -> io::Result<()> {
         Ok(file) => file,
         Err(ref e) if e.kind() == io::ErrorKind::AlreadyExists => {
             if loop {
-                quest::ask("Overwrite the existing file? [y/N] ");
-                if let Some(b) = quest::yesno(false)? {
-                    break b;
+                print!("Overwrite the existing file? [y/N] ");
+                io::stdout().flush()?;
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                match answer.trim().to_ascii_lowercase().as_str() {
+                    "y" | "ye" | "yes" => break true,
+                    "" | "n" | "no" => break false,
+                    _ => continue,
                 }
             } {
                 File::create(&args.arg_path)?
@@ -118,8 +123,10 @@ fn main() -> io::Result<()> {
     thread::spawn({
         let stop = stop.clone();
         move || {
-            let _ = quest::ask("Recording! Press ⏎ to stop.");
-            let _ = quest::text();
+            println!("Recording! Press ⏎ to stop.");
+            if let Err(err) = io::stdin().read_line(&mut String::new()) {
+                eprintln!("Failed to read stop request: {err}");
+            }
             stop.store(true, Ordering::Release);
         }
     });
