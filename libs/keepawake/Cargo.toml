@@ -1,0 +1,22 @@
+# Library sources from https://github.com/rustdesk-org/keepawake-rs
+# 64d568586dd16551d02120e19668d2b0fec8e3c9, including macOS set_display.
+# Omit CLI build metadata (shadow-rs pulls in obsolete git2 and libgit2).
+[package]
+name = "keepawake"
+version = "0.4.3"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+cfg-if = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "3.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.48", features = ["Win32_System_Power"] }

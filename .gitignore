@@ -61,3 +61,6 @@ flutter/web/
 # Local git worktrees
 .worktrees/
 flutter/*.sh
+
+# virtual_display is a workspace member and uses the root lockfile.
+/libs/virtual_display/Cargo.lock
