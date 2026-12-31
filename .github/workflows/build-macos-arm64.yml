@@ -19,7 +19,9 @@ permissions:
 jobs:
   build-macos-arm64:
     name: aarch64-apple-darwin
-    runs-on: macos-15
+    runs-on: macos-26-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.3"
     steps:
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
@@ -108,19 +110,37 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
-          $VCPKG_ROOT/vcpkg install --x-install-root="$VCPKG_ROOT/installed"
+          # macOS normally builds natively. Target the media libraries (including FFmpeg)
+          # at ARM64, leaving vcpkg's build tools on the Intel host.
+          jq '.dependencies |= map(select(.host) | del(.host))' vcpkg.json > vcpkg-arm.json
+          mv vcpkg-arm.json vcpkg.json
+          cp "$VCPKG_ROOT/triplets/arm64-osx.cmake" res/vcpkg-triplets/
+          printf '\nset(VCPKG_BUILD_TYPE release)\nset(VCPKG_OSX_DEPLOYMENT_TARGET %s)\n' "$MACOSX_DEPLOYMENT_TARGET" >> res/vcpkg-triplets/arm64-osx.cmake
+          "$VCPKG_ROOT/vcpkg" install --triplet=arm64-osx --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Save ARM64 dependencies for this branch
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: aarch64-apple-darwin
 
       - name: Build rustdesk
         run: |
-          MIN_MACOS_VERSION="12.3"
-          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
-          sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
-          sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
-          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
-          echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
-          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+          sed -i '' "s/platform :osx, '.*'/platform :osx, '${MACOSX_DEPLOYMENT_TARGET}'/" flutter/macos/Podfile
+          sed -i '' "s/MACOSX_DEPLOYMENT_TARGET = [0-9.]*;/MACOSX_DEPLOYMENT_TARGET = ${MACOSX_DEPLOYMENT_TARGET};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+          features=$(python3 build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit --print-features)
+          cargo build --locked --target aarch64-apple-darwin --release --lib --bin service --features "$features"
+          out=target/aarch64-apple-darwin/release
+          mkdir -p target/release
+          cp "$out/liblibrustdesk.dylib" target/release/
+          cp "$out/liblibrustdesk.dylib" target/release/librustdesk.dylib
+          (cd flutter && FLUTTER_XCODE_ARCHS=arm64 FLUTTER_XCODE_ONLY_ACTIVE_ARCH=NO flutter build macos --release --no-pub)
           app=flutter/build/macos/Build/Products/Release/RustDesk.app
-          lipo "$app/Contents/MacOS/RustDesk" -verify_arch arm64
+          cp "$out/service" "$app/Contents/MacOS/"
+          for binary in MacOS/RustDesk MacOS/service Frameworks/liblibrustdesk.dylib; do
+            lipo "$app/Contents/$binary" -verify_arch arm64
+          done
+          codesign --force --sign - --entitlements flutter/macos/Runner/Release.entitlements "$app"
+          codesign --verify "$app"
           plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist"
 
       - name: Create unsigned dmg
