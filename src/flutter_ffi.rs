@@ -996,7 +996,7 @@ pub fn main_get_sound_inputs() -> Vec<String> {
     vec![String::from("")]
 }
 
-pub fn main_get_audio_outputs() -> ResultType<String> {
+pub fn main_get_audio_outputs() -> hbb_common::anyhow::Result<String> {
     #[cfg(windows)]
     return crate::platform::windows::audio_output::devices_json();
     #[cfg(not(windows))]
