@@ -425,6 +425,8 @@ class FfiModel with ChangeNotifier {
         // Voice call is closed with reason.
         final reason = evt['reason'].toString();
         parent.target?.chatModel.onVoiceCallClosed(reason);
+      } else if (name == 'half_duplex_mic') {
+        parent.target?.chatModel.onHalfDuplexMic(evt['active'] == 'true');
       } else if (name == 'on_voice_call_incoming') {
         // Voice call is requested by the peer.
         parent.target?.chatModel.onVoiceCallIncoming();

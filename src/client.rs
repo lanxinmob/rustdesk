@@ -2143,6 +2143,8 @@ impl ClientClipboardHandler {
 #[derive(Default)]
 pub struct AudioHandler {
     audio_decoder: Option<(AudioDecoder, Vec<f32>)>,
+    #[cfg(not(target_os = "linux"))]
+    target_device: Option<Device>,
     #[cfg(target_os = "linux")]
     simple: Option<psimple::Simple>,
     #[cfg(not(target_os = "linux"))]
@@ -2161,6 +2163,15 @@ pub struct AudioHandler {
     playback_recovery: audio_playback_recovery::PlaybackRecovery,
 }
 
+#[cfg(not(target_os = "linux"))]
+impl AudioHandler {
+    fn new_with_device(target_device: Option<Device>) -> Self {
+        Self {
+            target_device,
+            ..Default::default()
+        }
+    }
+}
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone, Copy)]
 struct DecodedAudioConfig {
@@ -2377,8 +2388,10 @@ impl AudioHandler {
     /// Start the audio playback.
     #[cfg(not(target_os = "linux"))]
     fn start_audio(&mut self, format0: AudioFormat) -> ResultType<()> {
-        let device = AUDIO_HOST
-            .default_output_device()
+        let device = self
+            .target_device
+            .clone()
+            .or_else(|| AUDIO_HOST.default_output_device())
             .with_context(|| "Failed to get default output device")?;
         log::info!(
             "Using default output device: \"{}\"",
@@ -3241,6 +3254,14 @@ impl LoginConfigHandler {
                 BoolOption::No
             })
             .into();
+        } else if name == keys::OPTION_DISABLE_REMOTE_MIC {
+            if config.options.get(&name).is_some_and(|value| value == "Y") {
+                config.options.remove(&name);
+            } else {
+                config.options.insert(name, "Y".to_owned());
+            }
+            self.save_config(config);
+            return None;
         } else if name == "disable-clipboard" {
             config.disable_clipboard.v = !config.disable_clipboard.v;
             option.disable_clipboard = (if config.disable_clipboard.v {
@@ -3494,6 +3515,8 @@ impl LoginConfigHandler {
             self.config.enable_file_copy_paste.v
         } else if name == "disable-audio" {
             self.config.disable_audio.v
+        } else if name == keys::OPTION_DISABLE_REMOTE_MIC {
+            self.config.options.get(name).is_some_and(|v| v == "Y")
         } else if name == "disable-clipboard" {
             self.config.disable_clipboard.v
         } else if name == "show-quality-monitor" {
@@ -4152,9 +4175,32 @@ pub fn start_video_thread<F, T>(
 /// Start an audio thread
 /// Return a audio [`MediaSender`]
 pub fn start_audio_thread() -> MediaSender {
+    #[cfg(not(target_os = "linux"))]
+    {
+        return start_audio_thread_with_device(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
+        std::thread::spawn(move || {
+            let mut audio_handler = AudioHandler::default();
+            while let Ok(data) = audio_receiver.recv() {
+                match data {
+                    MediaData::AudioFrame(af) => audio_handler.handle_frame(*af),
+                    MediaData::AudioFormat(f) => audio_handler.handle_format(f),
+                    _ => {}
+                }
+            }
+        });
+        audio_sender
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn start_audio_thread_with_device(device: Option<Device>) -> MediaSender {
     let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
     std::thread::spawn(move || {
-        let mut audio_handler = AudioHandler::default();
+        let mut audio_handler = AudioHandler::new_with_device(device);
         loop {
             #[cfg(target_os = "windows")]
             let received = audio_handler.receive_audio(&audio_receiver);
@@ -4961,6 +5007,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
         peer: &mut Stream,
     );
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream);
+    fn on_half_duplex_mic(&self, _active: bool) {}
 
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>>;
 
@@ -5068,6 +5115,7 @@ pub enum Data {
     ElevateWithLogon(String, String),
     NewVoiceCall,
     CloseVoiceCall,
+    DisableRemoteMic(bool),
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
     RenameFile((i32, String, String, bool)),

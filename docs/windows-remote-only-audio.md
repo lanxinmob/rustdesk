@@ -10,7 +10,7 @@ The selected endpoint is stored by Windows endpoint ID for compatibility with ol
 | --- | --- |
 | Normal | RustDesk does not change the Windows default output or mute state. |
 | Remote only, no connection | The local output is left unchanged. The preferred VB-CABLE endpoint is selected automatically for the next remote connection. |
-| First remote video/audio connection | The worker saves the console, multimedia, and communications default endpoint IDs, every active endpoint's volume and mute state, and the selected cable volume, then switches all three roles to the selected virtual endpoint. |
+| First remote video/audio connection | RustDesk saves the default outputs, volume levels, and mute states. It sets VB-CABLE to the current Windows volume, then switches all three default outputs (console, multimedia, and communications) to VB-CABLE. |
 | Last remote connection disconnects | The saved physical output is restored with the exact default endpoint, volume, and mute state it had before the connection. |
 | Switch to Normal while connected | The worker immediately restores the saved physical output and clears the switched state. No manual reconnect or Windows sound-panel action is required. |
 | VB-CABLE endpoint changes | The worker re-detects the preferred usable endpoint and keeps the original physical output unchanged in the saved state. |
@@ -32,7 +32,7 @@ The selected endpoint is also passed to the server audio capture path. WASAPI lo
 
 1. With Normal selected, play local audio and confirm the default endpoint and mute state do not change.
 2. Select Remote only with no active connection and confirm local playback remains unchanged.
-3. Connect one Mac client, play a browser video, and confirm the Mac hears it while the Windows speakers remain silent.
+3. Set the Windows volume to 35% and connect one Mac client. Confirm the volume slider stays at 35% when Windows switches to VB-CABLE. Play a browser video and confirm the Mac hears it while the Windows speakers remain silent.
 4. Connect a second client, disconnect the first, and confirm the Windows output remains routed to the cable.
 5. Disconnect the last client and confirm the original physical endpoint, volume, and mute state are restored exactly.
 6. While connected, confirm RustDesk uses the preferred two-channel VB-CABLE endpoint automatically, without a device dropdown.

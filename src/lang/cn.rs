@@ -845,5 +845,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("privacy-mode-background", "隐私模式背景"),
         ("Black", "纯黑"),
         ("Desktop wallpaper and taskbar", "桌面壁纸和任务栏"),
+        ("Auto remote microphone", "自动远程麦克风"),
+        ("Remote microphone active", "远程麦克风已开启"),
     ].iter().cloned().collect();
 }

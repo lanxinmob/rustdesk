@@ -7,11 +7,9 @@ use crate::{
     ui_interface::use_texture_render,
 };
 use async_trait::async_trait;
-#[cfg(all(target_os = "windows", not(feature = "flutter")))]
-use base::config::keys;
 #[cfg(not(feature = "flutter"))]
 use base::fs;
-use base::message_proto::*;
+use base::{config::keys, message_proto::*};
 #[cfg(feature = "flutter")]
 use bytes::Bytes;
 use hbb_common::{
@@ -392,6 +390,10 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn toggle_option(&self, name: String) {
         let msg = self.lc.write().unwrap().toggle_option(name.clone());
+        if name == keys::OPTION_DISABLE_REMOTE_MIC {
+            let disabled = self.lc.read().unwrap().get_toggle_option(&name);
+            self.send(Data::DisableRemoteMic(disabled));
+        }
         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
         if name == keys::OPTION_ENABLE_FILE_COPY_PASTE {
             self.send(Data::ToggleClipboardFile);
@@ -1754,6 +1756,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn on_voice_call_closed(&self, reason: &str);
     fn on_voice_call_waiting(&self);
     fn on_voice_call_incoming(&self);
+    fn on_half_duplex_mic(&self, _active: bool) {}
     fn get_rgba(&self, display: usize) -> *const u8;
     fn next_rgba(&self, display: usize);
     #[cfg(all(feature = "vram", feature = "flutter"))]

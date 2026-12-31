@@ -147,6 +147,7 @@ const String kOptionFollowRemoteWindow = "follow_remote_window";
 const String kOptionZoomCursor = "zoom-cursor";
 const String kOptionShowQualityMonitor = "show_quality_monitor";
 const String kOptionDisableAudio = "disable_audio";
+const String kOptionDisableRemoteMic = "disable_remote_mic";
 const String kOptionRemoteOnlyAudioDevice = "remote-only-audio-device";
 const String kOptionRemoteOnlyAudioMode = "remote-only-audio-mode";
 const String kOptionEnableFileCopyPaste = "enable-file-copy-paste";

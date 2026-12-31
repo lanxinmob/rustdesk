@@ -15,7 +15,10 @@ use crate::keyboard::client::map_key_to_control_key;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::platform::WallPaperRemover;
 #[cfg(windows)]
-use crate::portable_service::client as portable_client;
+use crate::{
+    client::start_audio_thread_with_device, platform::windows::audio_output,
+    portable_service::client as portable_client,
+};
 use crate::{
     client::{
         new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
@@ -24,6 +27,11 @@ use crate::{
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
+use base::{
+    config::keys,
+    fs::{self, can_enable_overwrite_detection, JobType},
+    message_proto::{option_message::BoolOption, permission_info::Permission, HalfDuplexAudio},
+};
 use cidr_utils::cidr::IpCidr;
 #[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;
@@ -45,11 +53,6 @@ use hbb_common::{
     },
     tokio_util::codec::{BytesCodec, Framed},
 };
-use base::{
-    config::keys,
-    fs::{self, can_enable_overwrite_detection, JobType},
-    message_proto::{option_message::BoolOption, permission_info::Permission},
-};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use scrap::android::{call_main_service_key_event, call_main_service_pointer_input};
 use scrap::camera;
@@ -62,7 +65,7 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering},
         mpsc as std_mpsc,
     },
 };
@@ -78,6 +81,19 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+
+static HALF_DUPLEX_OWNER: AtomicI32 = AtomicI32::new(0);
+
+fn make_half_duplex_audio_msg(active: bool) -> Message {
+    let mut misc = Misc::new();
+    misc.set_half_duplex_audio(HalfDuplexAudio {
+        active,
+        ..Default::default()
+    });
+    let mut msg = Message::new();
+    msg.set_misc(misc);
+    msg
+}
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -457,6 +473,7 @@ pub struct Connection<'a> {
     from_switch: bool,
     voice_call_request_timestamp: Option<NonZeroI64>,
     voice_calling: bool,
+    half_duplex_talking: bool,
     options_in_login: Option<OptionMessage>,
     #[cfg(not(any(target_os = "ios")))]
     pressed_modifiers: HashSet<rdev::Key>,
@@ -689,6 +706,7 @@ impl Connection<'_> {
             audio_sender: None,
             voice_call_request_timestamp: None,
             voice_calling: false,
+            half_duplex_talking: false,
             options_in_login: None,
             #[cfg(not(any(target_os = "ios")))]
             pressed_modifiers: Default::default(),
@@ -792,6 +810,10 @@ impl Connection<'_> {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        #[cfg(windows)]
+        let mut capture_demand_rx = audio_output::subscribe_capture_demand();
+        #[cfg(windows)]
+        capture_demand_rx.mark_changed();
         let mut manual_disconnect = false;
         loop {
             tokio::select! {
@@ -807,6 +829,24 @@ impl Connection<'_> {
                 _ = login_deadline(conn.authorized, started) => {
                     conn.on_close("Timeout", true).await;
                     break;
+                }
+                // select! doesn't accept cfg attributes on individual branches.
+                Some(demand) = async {
+                    #[cfg(windows)]
+                    {
+                        capture_demand_rx.changed().await.ok()?;
+                        Some(*capture_demand_rx.borrow_and_update())
+                    }
+                    #[cfg(not(windows))]
+                    std::future::pending::<Option<bool>>().await
+                }, if conn.authorized => {
+                    if !demand {
+                        conn.stop_half_duplex_audio(true).await;
+                    } else if conn.is_remote() && conn.audio_enabled() && !conn.voice_calling
+                        && HALF_DUPLEX_OWNER.load(Ordering::Acquire) == 0
+                    {
+                        conn.send(make_half_duplex_audio_msg(true)).await;
+                    }
                 }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
@@ -893,6 +933,9 @@ impl Connection<'_> {
                                 }
                             } else if &name == "audio" {
                                 conn.audio = enabled;
+                                if !enabled {
+                                    conn.stop_half_duplex_audio(true).await;
+                                }
                                 conn.send_permission(Permission::Audio, enabled).await;
                                 if conn.authorized {
                                     if let Some(s) = conn.server.upgrade() {
@@ -1159,20 +1202,19 @@ impl Connection<'_> {
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
-                    let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
 
-                    if latency > 1000 {
-                        match &msg.union {
-                            Some(message::Union::AudioFrame(_)) => {
-                                // log::info!("audio frame latency {}", instant.elapsed().as_secs_f32());
+                    match &msg.union {
+                        Some(message::Union::AudioFrame(_)) => {
+                            if conn.half_duplex_talking || instant.elapsed().as_millis() > 1000 {
                                 continue;
                             }
-                            _ => {}
+                            #[cfg(windows)]
+                            if audio_output::is_half_duplex_talk_active() {
+                                continue;
+                            }
                         }
-                    }
-                    match &msg.union {
                         Some(message::Union::Misc(m)) => {
                             match &m.union {
                                 Some(misc::Union::StopService(_)) => {
@@ -4138,11 +4180,61 @@ impl Connection<'_> {
                         }
                         _ => {}
                     },
+                    Some(misc::Union::HalfDuplexAudio(hd)) => {
+                        if !hd.active {
+                            self.stop_half_duplex_audio(false).await;
+                        } else {
+                            let eligible =
+                                self.is_remote() && self.audio_enabled() && !self.voice_calling;
+                            #[cfg(windows)]
+                            let eligible = eligible && audio_output::is_capture_demand_active();
+                            let id = self.inner.id();
+                            if eligible
+                                && match HALF_DUPLEX_OWNER.compare_exchange(
+                                    0,
+                                    id,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                ) {
+                                    Ok(_) => true,
+                                    Err(owner) => owner == id,
+                                }
+                            {
+                                if !self.half_duplex_talking {
+                                    self.audio_sender.take();
+                                }
+                                self.half_duplex_talking = true;
+                                #[cfg(windows)]
+                                audio_output::set_half_duplex_talk_active(true);
+                            } else {
+                                self.send(make_half_duplex_audio_msg(false)).await;
+                            }
+                        }
+                    }
                     Some(misc::Union::AudioFormat(format)) => {
                         if !self.disable_audio {
-                            // Drop the audio sender previously.
-                            drop(std::mem::replace(&mut self.audio_sender, None));
-                            self.audio_sender = Some(start_audio_thread());
+                            self.audio_sender.take();
+                            #[cfg(windows)]
+                            if self.half_duplex_talking {
+                                match audio_output::playback_device() {
+                                    Ok(Some(dev)) => {
+                                        self.audio_sender =
+                                            Some(start_audio_thread_with_device(Some(dev)));
+                                    }
+                                    Ok(None) => {
+                                        log::warn!("No half-duplex playback device available")
+                                    }
+                                    Err(err) => {
+                                        log::warn!("Cannot open half-duplex playback device: {err}")
+                                    }
+                                }
+                            } else {
+                                self.audio_sender = Some(start_audio_thread());
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                self.audio_sender = Some(start_audio_thread());
+                            }
                             self.audio_sender
                                 .as_ref()
                                 .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
@@ -5049,10 +5141,27 @@ impl Connection<'_> {
         }
     }
 
+    async fn stop_half_duplex_audio(&mut self, notify_peer: bool) {
+        let owns = HALF_DUPLEX_OWNER
+            .compare_exchange(self.inner.id(), 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+        if !self.half_duplex_talking && !owns {
+            return;
+        }
+        self.half_duplex_talking = false;
+        self.audio_sender.take();
+        #[cfg(windows)]
+        audio_output::set_half_duplex_talk_active(false);
+        if notify_peer {
+            self.send(make_half_duplex_audio_msg(false)).await;
+        }
+    }
+
     pub async fn handle_voice_call(&mut self, accepted: bool) {
         if let Some(ts) = self.voice_call_request_timestamp.take() {
             let msg = new_voice_call_response(ts.get(), accepted);
             if accepted {
+                self.stop_half_duplex_audio(true).await;
                 crate::audio_service::set_voice_call_input_device(
                     crate::get_default_sound_input(),
                     false,
@@ -5164,6 +5273,9 @@ impl Connection<'_> {
         if let Ok(q) = o.disable_audio.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_audio = q == BoolOption::Yes;
+                if self.disable_audio {
+                    self.stop_half_duplex_audio(true).await;
+                }
                 if let Some(s) = self.server.upgrade() {
                     if self.is_authed_view_camera_conn() {
                         if self.voice_calling || !self.audio_enabled() {
@@ -5546,6 +5658,7 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        self.stop_half_duplex_audio(false).await;
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call

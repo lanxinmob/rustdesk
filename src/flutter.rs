@@ -1092,6 +1092,14 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event::<&str>("on_voice_call_started", &[], &[]);
     }
 
+    fn on_half_duplex_mic(&self, active: bool) {
+        self.push_event(
+            "half_duplex_mic",
+            &[("active", if active { "true" } else { "false" })],
+            &[],
+        );
+    }
+
     fn on_voice_call_closed(&self, reason: &str) {
         let _res = self.push_event("on_voice_call_closed", &[("reason", reason)], &[]);
     }

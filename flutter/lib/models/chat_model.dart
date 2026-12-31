@@ -66,6 +66,7 @@ class ChatModel with ChangeNotifier {
   RxBool isWindowFocus = true.obs;
   BlockableOverlayState _blockableOverlayState = BlockableOverlayState();
   final Rx<VoiceCallStatus> _voiceCallStatus = Rx(VoiceCallStatus.notStarted);
+  final RxBool halfDuplexMicActive = false.obs;
   final RxBool _softKeyboardRequested = false.obs;
   bool _usingPhysicalChatInput = false;
 
@@ -85,6 +86,7 @@ class ChatModel with ChangeNotifier {
 
   @override
   void dispose() {
+    halfDuplexMicActive.value = false;
     inputNode.removeListener(_updateChatInputControl);
     _restoreChatInputControl();
     textController.dispose();
@@ -555,6 +557,7 @@ class ChatModel with ChangeNotifier {
   }
 
   close() {
+    halfDuplexMicActive.value = false;
     hideChatIconOverlay();
     hideChatWindowOverlay();
     notifyListeners();
@@ -611,6 +614,10 @@ class ChatModel with ChangeNotifier {
     if (!_usingPhysicalChatInput) return;
     _usingPhysicalChatInput = false;
     TextInput.restorePlatformInputControl();
+  }
+
+  void onHalfDuplexMic(bool active) {
+    halfDuplexMicActive.value = active;
   }
 
   void onVoiceCallWaiting() {

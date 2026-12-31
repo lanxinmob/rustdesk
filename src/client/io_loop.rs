@@ -78,6 +78,8 @@ pub struct Remote<T: InvokeUiSession> {
     sender: mpsc::UnboundedSender<Data>,
     // Stop sending local audio to remote client.
     stop_voice_call_sender: Option<std::sync::mpsc::Sender<()>>,
+    stop_half_duplex_sender: Option<std::sync::mpsc::Sender<()>>,
+    half_duplex_talking: bool,
     voice_call_request_timestamp: Option<NonZeroI64>,
     read_jobs: Vec<fs::TransferJob>,
     write_jobs: Vec<fs::TransferJob>,
@@ -148,6 +150,8 @@ impl<T: InvokeUiSession> Remote<T> {
             data_count: Arc::new(AtomicUsize::new(0)),
             video_format: CodecFormat::Unknown,
             stop_voice_call_sender: None,
+            stop_half_duplex_sender: None,
+            half_duplex_talking: false,
             voice_call_request_timestamp: None,
             elevation_requested: false,
             peer_info: Default::default(),
@@ -427,9 +431,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
-                if let Some(s) = self.stop_voice_call_sender.take() {
-                    s.send(()).ok();
-                }
+                self.stop_voice_call();
                 if kcp.is_some() {
                     // Attempted rather than skipped even here: if the loss was one-way the peer
                     // does get it, and drops its side instead of waiting out its own timeout.
@@ -577,14 +579,50 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn stop_voice_call(&mut self) {
-        let voice_call_sender = std::mem::replace(&mut self.stop_voice_call_sender, None);
-        if let Some(stopper) = voice_call_sender {
+        self.stop_half_duplex_mic();
+        if let Some(stopper) = self.stop_voice_call_sender.take() {
             let _ = stopper.send(());
         }
     }
 
-    // Start a voice call recorder, records audio and send to remote
+    fn stop_half_duplex_mic(&mut self) {
+        if !self.half_duplex_talking && self.stop_half_duplex_sender.is_none() {
+            return;
+        }
+        if let Some(sender) = self.stop_half_duplex_sender.take() {
+            let _ = sender.send(());
+            #[cfg(not(target_os = "ios"))]
+            audio_service::set_voice_call_input_device(None, true);
+        }
+        self.half_duplex_talking = false;
+        self.handler.ui_handler.on_half_duplex_mic(false);
+    }
+
+    fn send_half_duplex_audio(&self, active: bool) {
+        let mut misc = Misc::new();
+        misc.set_half_duplex_audio(HalfDuplexAudio {
+            active,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.sender.send(Data::Message(msg)).ok();
+    }
+
+    fn start_half_duplex_mic(&mut self) -> bool {
+        if let Some(sender) = self.stop_half_duplex_sender.take() {
+            let _ = sender.send(());
+        }
+        self.stop_half_duplex_sender = self.start_mic_recorder(true);
+        self.stop_half_duplex_sender.is_some()
+    }
+
     fn start_voice_call(&mut self) -> Option<std::sync::mpsc::Sender<()>> {
+        self.stop_half_duplex_mic();
+        self.start_mic_recorder(false)
+    }
+
+    fn start_mic_recorder(&self, half_duplex: bool) -> Option<std::sync::mpsc::Sender<()>> {
         if self.handler.is_file_transfer()
             || self.handler.is_port_forward()
             || self.handler.is_terminal()
@@ -599,7 +637,12 @@ impl<T: InvokeUiSession> Remote<T> {
             // It's better to distinguish the server side and client side.
             // But it' not necessary for now, because it's not a common case.
             // And it is immediately known when the input device is changed.
-            crate::audio_service::set_voice_call_input_device(get_default_sound_input(), false);
+            let device = if half_duplex {
+                audio_service::get_voice_call_input_device().or_else(get_default_sound_input)
+            } else {
+                get_default_sound_input()
+            };
+            audio_service::set_voice_call_input_device(device, false);
             // Create a channel to receive error or closed message
             let (tx, rx) = std::sync::mpsc::channel();
             let (tx_audio_data, mut rx_audio_data) =
@@ -626,7 +669,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 client_conn_inner,
                                 false,
                             );
-                            crate::audio_service::set_voice_call_input_device(None, true);
+                            // Half-duplex resets synchronously so a late worker exit cannot
+                            // clear the device selected by a subsequent voice call.
+                            if !half_duplex {
+                                audio_service::set_voice_call_input_device(None, true);
+                            }
                             break;
                         }
                         _ => {}
@@ -1363,6 +1410,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.elevation_requested = true;
             }
             Data::NewVoiceCall => {
+                self.stop_half_duplex_mic();
                 let msg = new_voice_call_request(true);
                 // Save the voice call request timestamp for the further validation.
                 self.voice_call_request_timestamp = Some(
@@ -1378,6 +1426,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler
                     .on_voice_call_closed("Closed manually by the peer");
                 allow_err!(peer.send(&msg).await);
+            }
+            Data::DisableRemoteMic(disabled) => {
+                if disabled && (self.half_duplex_talking || self.stop_half_duplex_sender.is_some())
+                {
+                    self.stop_half_duplex_mic();
+                    self.send_half_duplex_audio(false);
+                }
             }
             Data::ResetDecoder(display) => match display {
                 Some(display) => {
@@ -2489,6 +2544,26 @@ impl<T: InvokeUiSession> Remote<T> {
                             );
                         }
                     }
+                    Some(misc::Union::HalfDuplexAudio(hd)) => {
+                        if hd.active {
+                            let allowed = {
+                                let lc = self.handler.lc.read().unwrap();
+                                !lc.disable_audio.v
+                                    && !lc.get_toggle_option(keys::OPTION_DISABLE_REMOTE_MIC)
+                                    && self.stop_voice_call_sender.is_none()
+                            };
+                            if allowed && self.start_half_duplex_mic() {
+                                self.half_duplex_talking = true;
+                                self.send_half_duplex_audio(true);
+                                self.handler.ui_handler.on_half_duplex_mic(true);
+                            } else {
+                                self.stop_half_duplex_mic();
+                                self.send_half_duplex_audio(false);
+                            }
+                        } else {
+                            self.stop_half_duplex_mic();
+                        }
+                    }
                     Some(misc::Union::SupportedEncoding(e)) => {
                         log::info!("update supported encoding:{:?}", e);
                         self.handler.lc.write().unwrap().supported_encoding = e;
@@ -2502,7 +2577,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
-                    if !self.handler.lc.read().unwrap().disable_audio.v {
+                    if !self.half_duplex_talking && !self.handler.lc.read().unwrap().disable_audio.v
+                    {
                         self.audio_sender
                             .send(MediaData::AudioFrame(Box::new(frame)))
                             .ok();

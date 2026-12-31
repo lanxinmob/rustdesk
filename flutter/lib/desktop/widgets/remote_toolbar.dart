@@ -854,6 +854,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
     if (!isWeb) {
       toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+      toolbarItems.add(_HalfDuplexMicMenu(ffi: widget.ffi));
     }
     if (!isWeb) toolbarItems.add(_RecordMenu());
     toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
@@ -2852,7 +2853,23 @@ class _ChatMenuState extends State<_ChatMenu> {
           ffi: widget.ffi,
           color: _ToolbarTheme.blueColor,
           hoverColor: _ToolbarTheme.hoverBlueColor,
-          menuChildrenGetter: (_) => [textChat(), voiceCall()]);
+          menuChildrenGetter: (_) => [
+                textChat(),
+                voiceCall(),
+                CkbMenuButton(
+                  ffi: widget.ffi,
+                  value: !bind.sessionGetToggleOptionSync(
+                      sessionId: widget.ffi.sessionId,
+                      arg: kOptionDisableRemoteMic),
+                  onChanged: (value) {
+                    if (value == null) return;
+                    bind.sessionToggleOption(
+                        sessionId: widget.ffi.sessionId,
+                        value: kOptionDisableRemoteMic);
+                  },
+                  child: Text(translate('Auto remote microphone')),
+                ),
+              ]);
     }
   }
 
@@ -2897,6 +2914,61 @@ class _ChatMenuState extends State<_ChatMenu> {
   }
 }
 
+Widget _microphoneInput(FFI ffi) {
+  return AudioInput(
+    builder: (devices, currentDevice, setDevice) {
+      return Column(
+        children: devices
+            .map((d) => RdoMenuButton<String>(
+                  child: Container(
+                    child: Text(d, overflow: TextOverflow.ellipsis),
+                    constraints: BoxConstraints(maxWidth: 250),
+                  ),
+                  value: d,
+                  groupValue: currentDevice,
+                  onChanged: (v) {
+                    if (v != null) setDevice(v);
+                  },
+                  ffi: ffi,
+                ))
+            .toList(),
+      );
+    },
+    isCm: false,
+    isVoiceCall: true,
+  );
+}
+
+class _HalfDuplexMicMenu extends StatelessWidget {
+  final FFI ffi;
+  const _HalfDuplexMicMenu({required this.ffi});
+
+  @override
+  Widget build(BuildContext context) {
+    return Obx(() {
+      if (!ffi.chatModel.halfDuplexMicActive.value) return Offstage();
+      return _IconSubmenuButton(
+        tooltip: 'Remote microphone active',
+        icon: const Icon(Icons.mic,
+            color: Colors.white, size: _ToolbarTheme.buttonSize),
+        color: _ToolbarTheme.redColor,
+        hoverColor: _ToolbarTheme.hoverRedColor,
+        ffi: ffi,
+        menuChildrenGetter: (_) => [
+          _microphoneInput(ffi),
+          Divider(),
+          MenuButton(
+            child: Text(translate('Mute')),
+            onPressed: () => bind.sessionToggleOption(
+                sessionId: ffi.sessionId, value: kOptionDisableRemoteMic),
+            ffi: ffi,
+          ),
+        ],
+      );
+    });
+  }
+}
+
 class _VoiceCallMenu extends StatelessWidget {
   final String id;
   final FFI ffi;
@@ -2909,33 +2981,8 @@ class _VoiceCallMenu extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     menuChildrenGetter(_IconSubmenuButtonState state) {
-      final audioInput = AudioInput(
-        builder: (devices, currentDevice, setDevice) {
-          return Column(
-            children: devices
-                .map((d) => RdoMenuButton<String>(
-                      child: Container(
-                        child: Text(
-                          d,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        constraints: BoxConstraints(maxWidth: 250),
-                      ),
-                      value: d,
-                      groupValue: currentDevice,
-                      onChanged: (v) {
-                        if (v != null) setDevice(v);
-                      },
-                      ffi: ffi,
-                    ))
-                .toList(),
-          );
-        },
-        isCm: false,
-        isVoiceCall: true,
-      );
       return [
-        audioInput,
+        _microphoneInput(ffi),
         Divider(),
         MenuButton(
           child: Text(translate('Stop voice call')),
